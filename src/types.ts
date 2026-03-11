@@ -54,6 +54,7 @@ export interface UsageData {
   fiveHourResetAt: Date | null;
   sevenDayResetAt: Date | null;
   apiUnavailable?: boolean; // true if API call failed (user should check DEBUG logs)
+  rateLimited?: boolean;   // true if API returned 429
 }
 
 /** Check if usage limit is reached (either window at 100%) */

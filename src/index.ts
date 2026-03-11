@@ -4,8 +4,11 @@ import { render } from './render/index.js';
 import { countConfigs } from './config-reader.js';
 import { getGitStatus } from './git.js';
 import { getUsage } from './usage-api.js';
-import type { RenderContext } from './types.js';
+import type { RenderContext, UsageData } from './types.js';
 import { fileURLToPath } from 'node:url';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
 
 export type MainDeps = {
   readStdin: typeof readStdin;
@@ -50,6 +53,8 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
       deps.getUsage(claudeDir ? { claudeDir: () => claudeDir } : {}),
     ]);
 
+    writeUsageFile(usageData);
+
     const sessionDuration = formatSessionDuration(transcript.sessionStart, deps.now);
 
     const ctx: RenderContext = {
@@ -89,6 +94,66 @@ export function formatSessionDuration(sessionStart?: Date, now: () => number = (
 function deriveClaudeDir(transcriptPath: string): string | undefined {
   const match = transcriptPath.match(/^(.*?\.claude(?:\/accounts\/[^/]+)?)\//);
   return match?.[1];
+}
+
+export function writeUsageFile(usageData: UsageData | null): void {
+  const filePath = path.join(os.homedir(), '.claude', 'plugins', 'claude-statusline', 'usage.txt');
+  let content = '';
+
+  if (usageData?.rateLimited) {
+    content = '⚠ rate limited';
+  } else if (usageData?.apiUnavailable) {
+    content = '⚠ API err';
+  } else if (usageData) {
+    const limitReached = usageData.fiveHour === 100 || usageData.sevenDay === 100;
+    if (limitReached) {
+      const resetTime = usageData.fiveHour === 100
+        ? formatResetTimePlain(usageData.fiveHourResetAt)
+        : formatResetTimePlain(usageData.sevenDayResetAt);
+      content = resetTime ? `⚠ Limit reached (resets ${resetTime})` : `⚠ Limit reached`;
+    } else if (usageData.fiveHour !== null || usageData.sevenDay !== null) {
+      const fiveHourReset = formatResetTimePlain(usageData.fiveHourResetAt);
+      const fiveHourPart = fiveHourReset
+        ? `${usageData.fiveHour ?? '--'}% (${fiveHourReset})`
+        : `${usageData.fiveHour ?? '--'}%`;
+
+      const sevenDayReset = formatResetTimePlain(usageData.sevenDayResetAt);
+      const sevenDayPart = sevenDayReset
+        ? `${usageData.sevenDay ?? '--'}% (${sevenDayReset})`
+        : `${usageData.sevenDay ?? '--'}%`;
+
+      content = `${fiveHourPart} / ${sevenDayPart}`;
+    }
+  }
+
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(filePath, content, 'utf8');
+  } catch {
+    // Ignore write failures
+  }
+}
+
+function formatResetTimePlain(resetAt: Date | null): string {
+  if (!resetAt) return '';
+  const diffMs = resetAt.getTime() - Date.now();
+  if (diffMs <= 0) return '';
+
+  const diffMins = Math.ceil(diffMs / 60000);
+  if (diffMins < 60) return `${diffMins}m`;
+
+  const hours = Math.floor(diffMins / 60);
+  if (hours < 24) {
+    const mins = diffMins % 60;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+
+  const days = Math.floor(hours / 24);
+  const remainingHours = hours % 24;
+  return remainingHours > 0 ? `${days}d ${remainingHours}h` : `${days}d`;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

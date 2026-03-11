@@ -34,14 +34,60 @@ interface UsageApiResponse {
 // File-based cache (Statusline runs as new process each render, so in-memory cache won't persist)
 const CACHE_TTL_MS = 60_000; // 60 seconds
 const CACHE_FAILURE_TTL_MS = 15_000; // 15 seconds for failed requests
+const LOCK_STALE_MS = 10_000; // 10 seconds — covers 5s API timeout + margin
 
 interface CacheFile {
   data: UsageData;
   timestamp: number;
 }
 
+interface LockFile {
+  pid: number;
+  timestamp: number;
+}
+
 function getCachePath(homeDir: string): string {
   return path.join(homeDir, '.claude', 'plugins', 'claude-statusline', '.usage-cache.json');
+}
+
+function getLockPath(homeDir: string): string {
+  return path.join(homeDir, '.claude', 'plugins', 'claude-statusline', '.usage-lock.json');
+}
+
+/** Acquire the lock. Returns true if acquired (file created or stale lock stolen), false if a fresh lock exists. */
+function acquireLock(homeDir: string, now: number): boolean {
+  const lockPath = getLockPath(homeDir);
+  try {
+    if (fs.existsSync(lockPath)) {
+      const content = fs.readFileSync(lockPath, 'utf8');
+      const lock: LockFile = JSON.parse(content);
+      if (now - lock.timestamp < LOCK_STALE_MS) return false; // fresh lock held by another session
+      // stale lock — session likely died, steal it
+    }
+    const cacheDir = path.dirname(lockPath);
+    if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: now }), 'utf8');
+    return true;
+  } catch {
+    return false; // write failure or contention — back off
+  }
+}
+
+/** Release the lock by deleting the lock file. Swallows errors. */
+function releaseLock(homeDir: string): void {
+  try { fs.unlinkSync(getLockPath(homeDir)); } catch { /* ignore */ }
+}
+
+/** Read cache ignoring TTL — used when lock is contended so we return last known data. */
+function readCacheAny(homeDir: string): UsageData | null {
+  try {
+    const content = fs.readFileSync(getCachePath(homeDir), 'utf8');
+    const cache: CacheFile = JSON.parse(content);
+    const data = cache.data;
+    if (data.fiveHourResetAt) data.fiveHourResetAt = new Date(data.fiveHourResetAt);
+    if (data.sevenDayResetAt) data.sevenDayResetAt = new Date(data.sevenDayResetAt);
+    return data;
+  } catch { return null; }
 }
 
 function readCache(homeDir: string, now: number): UsageData | null {
@@ -92,7 +138,7 @@ function writeCache(homeDir: string, data: UsageData, timestamp: number): void {
 export type UsageApiDeps = {
   homeDir: () => string;
   claudeDir?: () => string;        // optional override for credentials location (multi-account)
-  fetchApi: (accessToken: string) => Promise<UsageApiResponse | null>;
+  fetchApi: (accessToken: string) => Promise<UsageApiResponse | null | typeof RATE_LIMITED>;
   now: () => number;
 };
 
@@ -121,6 +167,11 @@ export async function getUsage(overrides: Partial<UsageApiDeps> = {}): Promise<U
     return cached;
   }
 
+  // Acquire lock before making API call — prevents stampede when cache expires across multiple sessions
+  if (!acquireLock(homeDir, now)) {
+    return readCacheAny(homeDir); // another session is fetching, use stale data
+  }
+
   try {
     const credentials = readCredentials(homeDir, now, deps.claudeDir?.());
     if (!credentials) {
@@ -138,7 +189,7 @@ export async function getUsage(overrides: Partial<UsageApiDeps> = {}): Promise<U
 
     // Fetch usage from API
     const apiResponse = await deps.fetchApi(accessToken);
-    if (!apiResponse) {
+    if (apiResponse === RATE_LIMITED || !apiResponse) {
       // API call failed, cache the failure to prevent retry storms
       const failureResult: UsageData = {
         planName,
@@ -147,6 +198,7 @@ export async function getUsage(overrides: Partial<UsageApiDeps> = {}): Promise<U
         fiveHourResetAt: null,
         sevenDayResetAt: null,
         apiUnavailable: true,
+        ...(apiResponse === RATE_LIMITED && { rateLimited: true }),
       };
       writeCache(homeDir, failureResult, now);
       return failureResult;
@@ -175,6 +227,8 @@ export async function getUsage(overrides: Partial<UsageApiDeps> = {}): Promise<U
   } catch (error) {
     debug('getUsage failed:', error);
     return null;
+  } finally {
+    releaseLock(homeDir);
   }
 }
 
@@ -242,7 +296,9 @@ function parseDate(dateStr: string | undefined): Date | null {
   return date;
 }
 
-function fetchUsageApi(accessToken: string): Promise<UsageApiResponse | null> {
+const RATE_LIMITED = Symbol('RATE_LIMITED');
+
+function fetchUsageApi(accessToken: string): Promise<UsageApiResponse | null | typeof RATE_LIMITED> {
   return new Promise((resolve) => {
     const options = {
       hostname: 'api.anthropic.com',
@@ -264,6 +320,11 @@ function fetchUsageApi(accessToken: string): Promise<UsageApiResponse | null> {
       });
 
       res.on('end', () => {
+        if (res.statusCode === 429) {
+          debug('API rate limited (429)');
+          resolve(RATE_LIMITED);
+          return;
+        }
         if (res.statusCode !== 200) {
           debug('API returned non-200 status:', res.statusCode);
           resolve(null);

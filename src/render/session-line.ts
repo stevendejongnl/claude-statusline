@@ -58,7 +58,9 @@ export function renderSessionLine(ctx: RenderContext): string {
   }
 
   if (ctx.usageData?.planName) {
-    if (ctx.usageData.apiUnavailable) {
+    if (ctx.usageData.rateLimited) {
+      parts.push(yellow(`⚠ rate limited`));
+    } else if (ctx.usageData.apiUnavailable) {
       parts.push(yellow(`usage: ⚠`));
     } else if (isLimitReached(ctx.usageData)) {
       const resetTime = ctx.usageData.fiveHour === 100
