@@ -10,6 +10,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
+const ACCOUNT_ALIASES: Record<string, string> = {
+  personal: 'PH',
+  work: 'CS',
+};
+
 export type MainDeps = {
   readStdin: typeof readStdin;
   parseTranscript: typeof parseTranscript;
@@ -48,12 +53,15 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
     const { claudeMdCount, rulesCount, mcpCount, hooksCount } = await deps.countConfigs(stdin.cwd);
 
     const claudeDir = deriveClaudeDir(transcriptPath);
+    const accountAlias = claudeDir?.includes('/accounts/')
+      ? (ACCOUNT_ALIASES[path.basename(claudeDir)] ?? undefined)
+      : undefined;
     const [gitStatus, usageData] = await Promise.all([
       deps.getGitStatus(stdin.cwd),
       deps.getUsage(claudeDir ? { claudeDir: () => claudeDir } : {}),
     ]);
 
-    writeUsageFile(usageData);
+    writeUsageFile(usageData, accountAlias);
 
     const sessionDuration = formatSessionDuration(transcript.sessionStart, deps.now);
 
@@ -96,7 +104,7 @@ function deriveClaudeDir(transcriptPath: string): string | undefined {
   return match?.[1];
 }
 
-export function writeUsageFile(usageData: UsageData | null): void {
+export function writeUsageFile(usageData: UsageData | null, orgAlias?: string): void {
   const filePath = path.join(os.homedir(), '.claude', 'plugins', 'claude-statusline', 'usage.txt');
   let content = '';
 
@@ -124,6 +132,10 @@ export function writeUsageFile(usageData: UsageData | null): void {
 
       content = `${fiveHourPart} / ${sevenDayPart}`;
     }
+  }
+
+  if (orgAlias) {
+    content = content ? `${orgAlias} | ${content}` : orgAlias;
   }
 
   try {
