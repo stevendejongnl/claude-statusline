@@ -59,10 +59,15 @@ function acquireLock(homeDir: string, now: number): boolean {
   const lockPath = getLockPath(homeDir);
   try {
     if (fs.existsSync(lockPath)) {
-      const content = fs.readFileSync(lockPath, 'utf8');
-      const lock: LockFile = JSON.parse(content);
-      if (now - lock.timestamp < LOCK_STALE_MS) return false; // fresh lock held by another session
-      // stale lock — session likely died, steal it
+      try {
+        const content = fs.readFileSync(lockPath, 'utf8');
+        const lock: LockFile = JSON.parse(content);
+        if (now - lock.timestamp < LOCK_STALE_MS) return false; // fresh lock held by another session
+        // stale lock — session likely died, steal it
+      } catch {
+        // corrupt/empty lock file — treat as stale and steal it
+        debug('corrupt lock file, self-healing');
+      }
     }
     const cacheDir = path.dirname(lockPath);
     if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });

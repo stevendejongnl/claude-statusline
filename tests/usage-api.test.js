@@ -254,6 +254,30 @@ describe('getUsage caching behavior', () => {
     await getUsage({ homeDir: () => tempHome, fetchApi, now: () => 2000 });
     assert.equal(fetchCalls, 2);
   });
+
+  test('self-heals corrupt/empty lock file by stealing lock and calling API', async () => {
+    await writeCredentials(tempHome, buildCredentials());
+
+    // Write an empty (corrupt) lock file
+    const pluginsDir = path.join(tempHome, '.claude', 'plugins', 'claude-statusline');
+    await mkdir(pluginsDir, { recursive: true });
+    await writeFile(path.join(pluginsDir, '.usage-lock.json'), '', 'utf8');
+
+    let fetchCalls = 0;
+    const result = await getUsage({
+      homeDir: () => tempHome,
+      fetchApi: async () => {
+        fetchCalls += 1;
+        return buildApiResponse();
+      },
+      now: () => 1000,
+    });
+
+    // Should have acquired the lock despite empty file and called API
+    assert.equal(fetchCalls, 1);
+    assert.equal(result?.planName, 'Pro');
+    assert.equal(result?.fiveHour, 25);
+  });
 });
 
 describe('isLimitReached', () => {
